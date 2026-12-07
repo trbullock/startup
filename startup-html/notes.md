@@ -53,3 +53,16 @@ Plan for connecting the service to MongoDB:
 5. Preserve password hashing and duplicate-user checks, and handle database errors through the service's error handling.
 6. Test the auth, spot, and chat endpoints, restart the service, and confirm the data persists.
 
+## WebSocket
+
+Plan for adding WebSockets to the Fish Tracker chat:
+
+1. Add the `ws` package to the service and attach a WebSocket server to the same HTTP server as Express.
+2. Authenticate WebSocket connections using the existing HTTP-only `token` cookie. Do not send the token in the WebSocket URL.
+3. Let the client send a `chat:send` event containing message text. The server validates the text, gets the author from the authenticated user, saves the message to MongoDB, and broadcasts a `chat:message` event to connected users.
+4. Keep `GET /api/chat/messages` for loading chat history. Connect the WebSocket before loading history, then merge messages by ID to avoid missing or duplicating messages during startup. Remove the five-second polling and close the connection when leaving the chat.
+5. Show a connection or reconnecting state in the chat UI. Add WebSocket proxy support to `vite.config.js` for local development and confirm that the production host supports WebSocket upgrades.
+6. Test authentication, persistence, broadcasts, invalid messages, and disconnect handling in the service. Update the Playwright tests to cover sending and receiving live messages.
+
+MongoDB remains the source of truth; the browser can use its native WebSocket API, so only the service needs a WebSocket dependency.
+
