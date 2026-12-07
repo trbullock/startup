@@ -327,7 +327,11 @@ async function handleChatWebSocketMessage(webSocket, webSocketServer, chatMessag
   };
   await chatMessagesCollection.insertOne({ ...message });
 
-  const messageEvent = JSON.stringify({ type: 'chat:message', message });
+  const messageEvent = JSON.stringify({
+    type: 'chat:message',
+    message,
+    ...(typeof event.clientMessageId === 'string' && { clientMessageId: event.clientMessageId }),
+  });
   for (const client of webSocketServer.clients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(messageEvent, (error) => {

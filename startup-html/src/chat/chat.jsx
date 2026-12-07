@@ -15,29 +15,36 @@ async function readJsonResponse(response) {
   return result;
 }
 
+function mergeMessages(currentMessages, incomingMessages) {
+  const messagesById = new Map(currentMessages.map((message) => [message.id, message]));
+  incomingMessages.forEach((message) => messagesById.set(message.id, message));
+  return [...messagesById.values()].sort((first, second) => (
+    first.sentAt.localeCompare(second.sentAt)
+  ));
+}
+
 export function Chat({ currentUser }) {
   const [messages, setMessages] = React.useState([]);
   const [messageText, setMessageText] = React.useState('');
   const [error, setError] = React.useState('');
   const [loading, setLoading] = React.useState(true);
   const [submitting, setSubmitting] = React.useState(false);
+  const [connectionStatus, setConnectionStatus] = React.useState('connecting');
+  const socketRef = React.useRef(null);
+  const pendingMessageIdRef = React.useRef(null);
 
   React.useEffect(() => {
     let active = true;
-    let timeoutId;
+    let reconnectTimeoutId;
+    let hasConnected = false;
+    let socket;
 
     async function loadMessages() {
       try {
         const response = await fetch('/api/chat/messages', { credentials: 'include' });
         const result = await readJsonResponse(response);
         if (active) {
-          setMessages((currentMessages) => {
-            const messagesById = new Map(currentMessages.map((message) => [message.id, message]));
-            result.forEach((message) => messagesById.set(message.id, message));
-            return [...messagesById.values()].sort((first, second) => (
-              first.sentAt.localeCompare(second.sentAt)
-            ));
-          });
+          setMessages((currentMessages) => mergeMessages(currentMessages, result));
           setError('');
         }
       } catch (loadError) {
@@ -47,42 +54,112 @@ export function Chat({ currentUser }) {
       } finally {
         if (active) {
           setLoading(false);
-          timeoutId = setTimeout(loadMessages, 5000);
         }
       }
     }
 
+    function connect() {
+      if (!active) return;
+
+      setConnectionStatus(hasConnected ? 'reconnecting' : 'connecting');
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      socketRef.current = socket;
+
+      socket.addEventListener('open', () => {
+        if (!active) return;
+        hasConnected = true;
+        setConnectionStatus('connected');
+        loadMessages();
+      });
+
+      socket.addEventListener('message', (event) => {
+        if (!active) return;
+
+        let chatEvent;
+        try {
+          if (typeof event.data !== 'string') {
+            throw new Error('Chat events must be text.');
+          }
+          chatEvent = JSON.parse(event.data);
+        } catch {
+          setError('The chat service sent an invalid event.');
+          return;
+        }
+
+        if (chatEvent.type === 'chat:message' && chatEvent.message?.id) {
+          setMessages((currentMessages) => mergeMessages(currentMessages, [chatEvent.message]));
+          if (chatEvent.clientMessageId === pendingMessageIdRef.current) {
+            pendingMessageIdRef.current = null;
+            setMessageText('');
+            setSubmitting(false);
+          }
+          setError('');
+        } else if (chatEvent.type === 'chat:error') {
+          pendingMessageIdRef.current = null;
+          setSubmitting(false);
+          setError(chatEvent.msg || 'Your message could not be sent.');
+        }
+      });
+
+      socket.addEventListener('error', () => {
+        if (active) setConnectionStatus('reconnecting');
+      });
+
+      socket.addEventListener('close', () => {
+        if (!active) return;
+        if (socketRef.current === socket) socketRef.current = null;
+        pendingMessageIdRef.current = null;
+        setSubmitting(false);
+        setConnectionStatus('reconnecting');
+        reconnectTimeoutId = window.setTimeout(connect, 2000);
+      });
+    }
+
+    connect();
     loadMessages();
+
     return () => {
       active = false;
-      clearTimeout(timeoutId);
+      window.clearTimeout(reconnectTimeoutId);
+      const currentSocket = socketRef.current;
+      socketRef.current = null;
+      if (currentSocket && currentSocket.readyState !== WebSocket.CLOSED) {
+        currentSocket.close(1000, 'Leaving chat');
+      }
     };
   }, []);
 
-  async function handleSubmit(event) {
+  function handleSubmit(event) {
     event.preventDefault();
     const text = messageText.trim();
 
     if (!text || !currentUser || submitting) return;
 
+    const socket = socketRef.current;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setError('Chat is reconnecting. Your message has not been sent.');
+      return;
+    }
+
+    const clientMessageId = window.crypto.randomUUID();
     setSubmitting(true);
     try {
-      const response = await fetch('/api/chat/messages', {
-        method: 'POST',
-        credentials: 'include',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      const newMessage = await readJsonResponse(response);
-      setMessages((previousMessages) => [...previousMessages, newMessage]);
-      setMessageText('');
+      pendingMessageIdRef.current = clientMessageId;
+      socket.send(JSON.stringify({ type: 'chat:send', text, clientMessageId }));
       setError('');
-    } catch (submitError) {
-      setError(submitError.message || 'Your message could not be sent.');
-    } finally {
+    } catch {
+      pendingMessageIdRef.current = null;
       setSubmitting(false);
+      setError('Your message could not be sent. Please try again.');
     }
   }
+
+  const connectionLabel = {
+    connecting: 'Connecting',
+    connected: 'Connected',
+    reconnecting: 'Reconnecting',
+  }[connectionStatus];
 
   return (
     <main className="container page-main chat-page">
@@ -93,6 +170,10 @@ export function Chat({ currentUser }) {
             <h2 id="chat-heading">Fishing community</h2>
             <p>Share tips, catches, and local conditions.</p>
           </div>
+          <p className={`chat-connection-status chat-connection-status--${connectionStatus}`} role="status">
+            <span className="chat-connection-indicator" aria-hidden="true" />
+            {connectionLabel}
+          </p>
         </header>
 
         <div id="chat-messages" aria-label="Community chat conversation" aria-live="polite">
@@ -136,7 +217,7 @@ export function Chat({ currentUser }) {
             </p>
             <form className="chat-composer" onSubmit={handleSubmit}>
               <label className="visually-hidden" htmlFor="message">Message</label>
-            <input
+              <input
                 className="form-control chat-composer-input"
                 id="message"
                 name="message"
@@ -146,8 +227,12 @@ export function Chat({ currentUser }) {
                 onChange={(event) => setMessageText(event.target.value)}
                 required
               />
-              <button className="btn btn-primary chat-send-button" type="submit" disabled={!messageText.trim() || submitting}>
-                {submitting ? 'Sending...' : 'Send'}
+              <button
+                className="btn btn-primary chat-send-button"
+                type="submit"
+                disabled={!messageText.trim() || submitting || connectionStatus !== 'connected'}
+              >
+                {submitting ? 'Sending...' : connectionStatus === 'connected' ? 'Send' : 'Connecting...'}
               </button>
             </form>
           </>

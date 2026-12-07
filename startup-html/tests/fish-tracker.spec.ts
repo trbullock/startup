@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Page, type Route, type WebSocketRoute } from '@playwright/test';
 
 const user = {
   email: 'angler@example.com',
@@ -7,6 +7,7 @@ const user = {
 };
 
 type ApiHandler = (route: Route) => Promise<void>;
+type ClientChatEvent = { type: string; text?: string; clientMessageId?: string };
 
 async function mockApi(page: Page, handlers: Record<string, ApiHandler>) {
   await page.route('**/api/**', async (route) => {
@@ -25,6 +26,23 @@ async function mockApi(page: Page, handlers: Record<string, ApiHandler>) {
 
     await handler(route);
   });
+}
+
+async function mockChatWebSocket(
+  page: Page,
+  onChatSend?: (event: ClientChatEvent, socket: WebSocketRoute) => void,
+) {
+  const sentEvents: ClientChatEvent[] = [];
+  await page.routeWebSocket('**/ws', (socket) => {
+    socket.onMessage((data) => {
+      const event = JSON.parse(String(data)) as ClientChatEvent;
+      if (event.type === 'chat:send') {
+        sentEvents.push(event);
+        onChatSend?.(event, socket);
+      }
+    });
+  });
+  return sentEvents;
 }
 
 async function respondWithJson(route: Route, body: unknown, status = 200) {
@@ -107,6 +125,7 @@ test('account creation reports mismatched passwords without sending a request', 
 });
 
 test('new accounts are taken to the community chat', async ({ page }) => {
+  await mockChatWebSocket(page);
   await mockApi(page, {
     'GET /api/auth/me': (route) => respondWithJson(route, { msg: 'Unauthorized' }, 401),
     'POST /api/auth/create': async (route) => {
@@ -130,6 +149,7 @@ test('new accounts are taken to the community chat', async ({ page }) => {
   await page.getByRole('button', { name: 'Create account' }).click();
 
   await expect(page.getByRole('heading', { name: 'Fishing community' })).toBeVisible();
+  await expect(page.locator('.chat-connection-status')).toHaveText('Connected');
   await expect(page.getByText('There are no messages yet. Start the conversation.')).toBeVisible();
   await expect(page.locator('#chat-username')).toHaveText(user.displayName);
 });
@@ -148,25 +168,55 @@ test('signed-in users can send a chat message', async ({ page }) => {
     sentAt: '2026-12-06T12:00:00.000Z',
   };
 
+  const sentEvents = await mockChatWebSocket(page, (event, socket) => {
+    socket.send(JSON.stringify({
+      type: 'chat:message',
+      message: { ...message, sentAt: new Date().toISOString() },
+      clientMessageId: event.clientMessageId,
+    }));
+  });
   await mockApi(page, {
     'GET /api/auth/me': (route) => respondWithJson(route, user),
     'GET /api/chat/messages': (route) => respondWithJson(route, [incomingMessage]),
-    'POST /api/chat/messages': async (route) => {
-      expect(route.request().postDataJSON()).toEqual({ text: message.text });
-      await respondWithJson(route, message, 201);
-    },
   });
 
   await page.goto('/chat');
+  await expect(page.locator('.chat-connection-status')).toHaveText('Connected');
   await page.getByLabel('Message').fill(message.text);
   await page.getByRole('button', { name: 'Send' }).click();
 
+  await expect.poll(() => sentEvents).toHaveLength(1);
+  expect(sentEvents[0]).toMatchObject({
+    type: 'chat:send',
+    text: message.text,
+    clientMessageId: expect.any(String),
+  });
   const receivedMessage = page.getByRole('listitem').filter({ hasText: incomingMessage.text });
   const sentMessage = page.getByRole('listitem').filter({ hasText: message.text });
   await expect(receivedMessage).toHaveClass(/chat-message$/);
   await expect(sentMessage).toBeVisible();
   await expect(sentMessage).toHaveClass(/chat-message--own/);
   await expect(sentMessage.getByText(user.displayName, { exact: true })).toBeVisible();
+  await expect(page.getByLabel('Message')).toHaveValue('');
+});
+
+test('chat reconnects after its WebSocket connection closes', async ({ page }) => {
+  let connectionCount = 0;
+  await page.routeWebSocket('**/ws', (socket) => {
+    connectionCount += 1;
+    if (connectionCount === 1) {
+      setTimeout(() => socket.close({ code: 1000, reason: 'Simulated disconnect' }), 50);
+    }
+  });
+  await mockApi(page, {
+    'GET /api/auth/me': (route) => respondWithJson(route, user),
+    'GET /api/chat/messages': (route) => respondWithJson(route, []),
+  });
+
+  await page.goto('/chat');
+  await expect(page.locator('.chat-connection-status')).toHaveText('Reconnecting');
+  await expect.poll(() => connectionCount, { timeout: 5000 }).toBeGreaterThan(1);
+  await expect(page.locator('.chat-connection-status')).toHaveText('Connected');
 });
 
 test('signed-in users can search for and add fishing spots', async ({ page }) => {

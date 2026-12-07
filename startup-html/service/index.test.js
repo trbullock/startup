@@ -231,6 +231,7 @@ describe('backend API', () => {
       sender.send(JSON.stringify({
         type: 'chat:send',
         text: '  Nice catch!  ',
+        clientMessageId: 'client-message-1',
         author: 'Impersonated Angler',
       }));
 
@@ -238,6 +239,7 @@ describe('backend API', () => {
       const senderEvent = JSON.parse(senderData.toString());
       const recipientEvent = JSON.parse(recipientData.toString());
       expect(senderEvent).toEqual(recipientEvent);
+      expect(senderEvent.clientMessageId).toBe('client-message-1');
       expect(senderEvent).toMatchObject({
         type: 'chat:message',
         message: {
