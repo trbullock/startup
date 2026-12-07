@@ -31,9 +31,11 @@ async function mockApi(page: Page, handlers: Record<string, ApiHandler>) {
 async function mockChatWebSocket(
   page: Page,
   onChatSend?: (event: ClientChatEvent, socket: WebSocketRoute) => void,
+  onConnect?: (socket: WebSocketRoute) => void,
 ) {
   const sentEvents: ClientChatEvent[] = [];
   await page.routeWebSocket('**/ws', (socket) => {
+    onConnect?.(socket);
     socket.onMessage((data) => {
       const event = JSON.parse(String(data)) as ClientChatEvent;
       if (event.type === 'chat:send') {
@@ -198,6 +200,35 @@ test('signed-in users can send a chat message', async ({ page }) => {
   await expect(sentMessage).toHaveClass(/chat-message--own/);
   await expect(sentMessage.getByText(user.displayName, { exact: true })).toBeVisible();
   await expect(page.getByLabel('Message')).toHaveValue('');
+});
+
+test('displays messages received live from another chat user', async ({ page }) => {
+  const liveMessage = {
+    id: 'message-live',
+    author: 'Trail Angler',
+    text: 'A few trout are rising by the inlet.',
+    sentAt: '2026-12-06T12:05:00.000Z',
+  };
+  let chatSocket: WebSocketRoute | undefined;
+  await mockChatWebSocket(page, undefined, (socket) => {
+    chatSocket = socket;
+  });
+  await mockApi(page, {
+    'GET /api/auth/me': (route) => respondWithJson(route, user),
+    'GET /api/chat/messages': (route) => respondWithJson(route, []),
+  });
+
+  await page.goto('/chat');
+  await expect(page.locator('.chat-connection-status')).toHaveText('Connected');
+  await expect.poll(() => chatSocket !== undefined).toBe(true);
+  if (!chatSocket) {
+    throw new Error('The chat WebSocket did not connect.');
+  }
+  chatSocket.send(JSON.stringify({ type: 'chat:message', message: liveMessage }));
+
+  const message = page.getByRole('listitem').filter({ hasText: liveMessage.text });
+  await expect(message).toBeVisible();
+  await expect(message).toContainText(liveMessage.author);
 });
 
 test('chat reconnects after its WebSocket connection closes', async ({ page }) => {

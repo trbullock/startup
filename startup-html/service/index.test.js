@@ -314,6 +314,42 @@ describe('backend API', () => {
     }
   });
 
+  test('continues broadcasting after a recipient disconnects', async () => {
+    collections.userCollection.findOne.mockImplementation(async ({ token }) => (
+      token === authenticatedUser.token ? authenticatedUser : null
+    ));
+    const service = await createWebSocketTestServer(app, collections);
+    const serverSockets = [];
+    service.webSocketServer.on('connection', (webSocket) => serverSockets.push(webSocket));
+    const sender = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+    const recipient = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+
+    try {
+      await Promise.all([once(sender, 'open'), once(recipient, 'open')]);
+      expect(serverSockets).toHaveLength(2);
+
+      const serverClose = Promise.race(serverSockets.map((webSocket) => once(webSocket, 'close')));
+      const recipientClose = once(recipient, 'close');
+      recipient.close();
+      await Promise.all([serverClose, recipientClose]);
+      expect([...service.webSocketServer.clients]).toHaveLength(1);
+      expect(serverSockets.filter((webSocket) => webSocket.readyState === WebSocket.CLOSED)).toHaveLength(1);
+
+      const senderMessage = once(sender, 'message');
+      sender.send(JSON.stringify({ type: 'chat:send', text: 'Still fishing!' }));
+      const [data] = await senderMessage;
+      const event = JSON.parse(data.toString());
+
+      expect(event).toMatchObject({
+        type: 'chat:message',
+        message: { author: authenticatedUser.displayName, text: 'Still fishing!' },
+      });
+      expect(collections.chatMessagesCollection.insertOne).toHaveBeenCalledWith(event.message);
+    } finally {
+      await closeWebSocketTestServer(service, [sender, recipient]);
+    }
+  });
+
   test('creates a fishing spot for the authenticated user', async () => {
     collections.userCollection.findOne.mockResolvedValue(authenticatedUser);
 
