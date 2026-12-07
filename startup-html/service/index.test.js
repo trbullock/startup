@@ -33,8 +33,8 @@ function makeCollections() {
   };
 }
 
-async function createWebSocketTestServer(app, userCollection) {
-  const service = createHttpServer(app, userCollection);
+async function createWebSocketTestServer(app, collections) {
+  const service = createHttpServer(app, collections);
   await new Promise((resolve, reject) => {
     service.httpServer.once('error', reject);
     service.httpServer.listen(0, '127.0.0.1', resolve);
@@ -47,13 +47,15 @@ async function createWebSocketTestServer(app, userCollection) {
   };
 }
 
-async function closeWebSocketTestServer(service, client) {
-  if (client?.readyState === WebSocket.OPEN) {
-    const closed = once(client, 'close');
-    client.close();
-    await closed;
-  } else if (client?.readyState === WebSocket.CLOSING) {
-    await once(client, 'close');
+async function closeWebSocketTestServer(service, clients) {
+  for (const client of clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      const closed = once(client, 'close');
+      client.close();
+      await closed;
+    } else if (client.readyState === WebSocket.CLOSING) {
+      await once(client, 'close');
+    }
   }
 
   await new Promise((resolve) => service.webSocketServer.close(resolve));
@@ -170,7 +172,7 @@ describe('backend API', () => {
     ['without an auth cookie', undefined],
     ['with an invalid auth cookie', 'token=invalid-token'],
   ])('rejects WebSocket connections %s', async (_description, cookie) => {
-    const service = await createWebSocketTestServer(app, collections.userCollection);
+    const service = await createWebSocketTestServer(app, collections);
     const client = new WebSocket(service.url, cookie ? { headers: { Cookie: cookie } } : {});
     const responsePromise = new Promise((resolve, reject) => {
       client.once('unexpected-response', (_request, response) => resolve(response));
@@ -185,7 +187,7 @@ describe('backend API', () => {
         expect(collections.userCollection.findOne).not.toHaveBeenCalled();
       }
     } finally {
-      await closeWebSocketTestServer(service, client);
+      await closeWebSocketTestServer(service, [client]);
     }
   });
 
@@ -193,7 +195,7 @@ describe('backend API', () => {
     collections.userCollection.findOne.mockImplementation(async ({ token }) => (
       token === authenticatedUser.token ? authenticatedUser : null
     ));
-    const service = await createWebSocketTestServer(app, collections.userCollection);
+    const service = await createWebSocketTestServer(app, collections);
     const client = new WebSocket(service.url, {
       headers: { Cookie: 'token=valid-token' },
     });
@@ -210,7 +212,103 @@ describe('backend API', () => {
       });
       expect(collections.userCollection.findOne).toHaveBeenCalledWith({ token: 'valid-token' }, {});
     } finally {
-      await closeWebSocketTestServer(service, client);
+      await closeWebSocketTestServer(service, [client]);
+    }
+  });
+
+  test('persists and broadcasts authenticated chat messages', async () => {
+    collections.userCollection.findOne.mockImplementation(async ({ token }) => (
+      token === authenticatedUser.token ? authenticatedUser : null
+    ));
+    const service = await createWebSocketTestServer(app, collections);
+    const sender = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+    const recipient = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+
+    try {
+      await Promise.all([once(sender, 'open'), once(recipient, 'open')]);
+      const senderMessage = once(sender, 'message');
+      const recipientMessage = once(recipient, 'message');
+      sender.send(JSON.stringify({
+        type: 'chat:send',
+        text: '  Nice catch!  ',
+        author: 'Impersonated Angler',
+      }));
+
+      const [[senderData], [recipientData]] = await Promise.all([senderMessage, recipientMessage]);
+      const senderEvent = JSON.parse(senderData.toString());
+      const recipientEvent = JSON.parse(recipientData.toString());
+      expect(senderEvent).toEqual(recipientEvent);
+      expect(senderEvent).toMatchObject({
+        type: 'chat:message',
+        message: {
+          id: 'test-uuid',
+          author: authenticatedUser.displayName,
+          text: 'Nice catch!',
+        },
+      });
+      expect(Number.isNaN(Date.parse(senderEvent.message.sentAt))).toBe(false);
+      expect(collections.chatMessagesCollection.insertOne).toHaveBeenCalledWith(senderEvent.message);
+    } finally {
+      await closeWebSocketTestServer(service, [sender, recipient]);
+    }
+  });
+
+  test.each([
+    ['malformed JSON', 'not json', 'Invalid chat event.'],
+    ['unsupported events', JSON.stringify({ type: 'chat:join' }), 'Unsupported chat event.'],
+    [
+      'empty message text',
+      JSON.stringify({ type: 'chat:send', text: '   ' }),
+      'Message text is required',
+    ],
+  ])('rejects WebSocket %s without saving a message', async (_description, payload, expectedError) => {
+    collections.userCollection.findOne.mockImplementation(async ({ token }) => (
+      token === authenticatedUser.token ? authenticatedUser : null
+    ));
+    const service = await createWebSocketTestServer(app, collections);
+    const client = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+
+    try {
+      await once(client, 'open');
+      const response = once(client, 'message');
+      client.send(payload);
+
+      const [data] = await response;
+      expect(JSON.parse(data.toString())).toEqual({
+        type: 'chat:error',
+        msg: expectedError,
+      });
+      expect(collections.chatMessagesCollection.insertOne).not.toHaveBeenCalled();
+    } finally {
+      await closeWebSocketTestServer(service, [client]);
+    }
+  });
+
+  test('does not broadcast a chat message when persistence fails', async () => {
+    collections.userCollection.findOne.mockImplementation(async ({ token }) => (
+      token === authenticatedUser.token ? authenticatedUser : null
+    ));
+    collections.chatMessagesCollection.insertOne.mockRejectedValue(new Error('database unavailable'));
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    const service = await createWebSocketTestServer(app, collections);
+    const sender = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+    const recipient = new WebSocket(service.url, { headers: { Cookie: 'token=valid-token' } });
+    const recipientMessages = [];
+    recipient.on('message', (data) => recipientMessages.push(data.toString()));
+
+    try {
+      await Promise.all([once(sender, 'open'), once(recipient, 'open')]);
+      const senderResponse = once(sender, 'message');
+      sender.send(JSON.stringify({ type: 'chat:send', text: 'Nice catch!' }));
+
+      const [data] = await senderResponse;
+      expect(JSON.parse(data.toString())).toEqual({
+        type: 'chat:error',
+        msg: 'Unable to send your message. Please try again.',
+      });
+      expect(recipientMessages).toEqual([]);
+    } finally {
+      await closeWebSocketTestServer(service, [sender, recipient]);
     }
   });
 

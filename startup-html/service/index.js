@@ -4,7 +4,7 @@ const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const express = require('express');
 const uuid = require('uuid');
-const { WebSocketServer } = require('ws');
+const { WebSocket, WebSocketServer } = require('ws');
 
 const authCookieName = 'token';
 const userIdentityCollation = { locale: 'en', strength: 2 };
@@ -248,9 +248,22 @@ function createApp({ userCollection, popularSpotsCollection, chatMessagesCollect
   return app;
 }
 
-function createHttpServer(app, userCollection) {
+function createHttpServer(app, { userCollection, chatMessagesCollection }) {
   const httpServer = http.createServer(app);
   const webSocketServer = new WebSocketServer({ noServer: true });
+
+  webSocketServer.on('connection', (webSocket) => {
+    webSocket.on('message', (data, isBinary) => {
+      handleChatWebSocketMessage(webSocket, webSocketServer, chatMessagesCollection, data, isBinary)
+        .catch((error) => {
+          console.error('Unable to process WebSocket chat message:', error);
+          sendWebSocketEvent(webSocket, {
+            type: 'chat:error',
+            msg: 'Unable to send your message. Please try again.',
+          });
+        });
+    });
+  });
 
   httpServer.on('upgrade', async (request, socket, head) => {
     const requestPath = new URL(request.url || '/', 'http://localhost').pathname;
@@ -278,6 +291,62 @@ function createHttpServer(app, userCollection) {
   });
 
   return { httpServer, webSocketServer };
+}
+
+async function handleChatWebSocketMessage(webSocket, webSocketServer, chatMessagesCollection, data, isBinary) {
+  if (isBinary) {
+    sendWebSocketEvent(webSocket, { type: 'chat:error', msg: 'Only JSON text messages are supported.' });
+    return;
+  }
+
+  let event;
+  try {
+    const text = Array.isArray(data) ? Buffer.concat(data).toString('utf8') : Buffer.from(data).toString('utf8');
+    event = JSON.parse(text);
+  } catch {
+    sendWebSocketEvent(webSocket, { type: 'chat:error', msg: 'Invalid chat event.' });
+    return;
+  }
+
+  if (!event || typeof event !== 'object' || Array.isArray(event) || event.type !== 'chat:send') {
+    sendWebSocketEvent(webSocket, { type: 'chat:error', msg: 'Unsupported chat event.' });
+    return;
+  }
+
+  const text = typeof event.text === 'string' ? event.text.trim() : '';
+  if (!text) {
+    sendWebSocketEvent(webSocket, { type: 'chat:error', msg: 'Message text is required' });
+    return;
+  }
+
+  const message = {
+    id: uuid.v4(),
+    author: webSocket.authUser.displayName,
+    text,
+    sentAt: new Date().toISOString(),
+  };
+  await chatMessagesCollection.insertOne({ ...message });
+
+  const messageEvent = JSON.stringify({ type: 'chat:message', message });
+  for (const client of webSocketServer.clients) {
+    if (client.readyState === WebSocket.OPEN) {
+      client.send(messageEvent, (error) => {
+        if (error) {
+          console.error('Unable to broadcast WebSocket chat message:', error);
+        }
+      });
+    }
+  }
+}
+
+function sendWebSocketEvent(webSocket, event) {
+  if (webSocket.readyState !== WebSocket.OPEN) return;
+
+  webSocket.send(JSON.stringify(event), (error) => {
+    if (error) {
+      console.error('Unable to send WebSocket chat event:', error);
+    }
+  });
 }
 
 function rejectWebSocketUpgrade(socket, statusCode) {
@@ -336,7 +405,7 @@ async function startServer() {
     chatMessagesCollection: database.chatMessagesCollection,
   });
 
-  const { httpServer } = createHttpServer(app, database.userCollection);
+  const { httpServer } = createHttpServer(app, database);
   return httpServer.listen(port, () => {
     console.log(`Listening on port ${port}`);
   });
