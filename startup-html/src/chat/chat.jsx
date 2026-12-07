@@ -86,60 +86,74 @@ export function Chat({ currentUser }) {
 
   return (
     <main className="container page-main chat-page">
-      <section className="content-panel" aria-labelledby="chat-heading">
-        <h2 id="chat-heading">Live conversation</h2>
-        <p>Join the conversation with other Fish Tracker members.</p>
+      <section className="content-panel chat-panel" aria-labelledby="chat-heading">
+        <header className="chat-room-header">
+          <div className="chat-room-avatar" aria-hidden="true">FT</div>
+          <div>
+            <h2 id="chat-heading">Fishing community</h2>
+            <p>Share tips, catches, and local conditions.</p>
+          </div>
+        </header>
 
-        <div id="chat-messages" aria-live="polite">
+        <div id="chat-messages" aria-label="Community chat conversation" aria-live="polite">
           {loading ? (
-            <p>Loading messages...</p>
+            <p role="status">Loading messages...</p>
           ) : messages.length === 0 ? (
-            <p>There are no messages yet. Start the conversation.</p>
+            <div className="chat-empty-state">
+              <p role="status">There are no messages yet. Start the conversation.</p>
+            </div>
           ) : (
             <ol className="chat-message-list">
               {messages.map((message) => (
-                <li key={message.id}>
-                  <p>
-                    <strong>{message.author}</strong>{' '}
-                    <time dateTime={message.sentAt}>
-                      {new Date(message.sentAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
-                    </time>
-                  </p>
-                  <p>{message.text}</p>
+                <li
+                  key={message.id}
+                  className={`chat-message${message.author === currentUser?.displayName ? ' chat-message--own' : ''}`}
+                >
+                  <div className="chat-message-avatar" aria-hidden="true">
+                    {message.author?.slice(0, 1).toUpperCase() || 'A'}
+                  </div>
+                  <div className="chat-message-content">
+                    <div className="chat-message-meta">
+                      <strong>{message.author}</strong>
+                      <time dateTime={message.sentAt}>
+                        {new Date(message.sentAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+                      </time>
+                    </div>
+                    <p className="chat-message-bubble">{message.text}</p>
+                  </div>
                 </li>
               ))}
             </ol>
           )}
         </div>
 
-        {error && <p role="alert">{error}</p>}
+        {error && <p className="chat-error" role="alert">{error}</p>}
 
         {currentUser ? (
-          <form onSubmit={handleSubmit}>
-            <label htmlFor="message">Message</label>
+          <>
+            <p className="chat-posting-as">
+              Posting as <strong id="chat-username">{currentUser.displayName}</strong>
+            </p>
+            <form className="chat-composer" onSubmit={handleSubmit}>
+              <label className="visually-hidden" htmlFor="message">Message</label>
             <input
-              className="form-control"
-              id="message"
-              name="message"
-              type="text"
-              placeholder="Share a fishing tip"
-              value={messageText}
-              onChange={(event) => setMessageText(event.target.value)}
-              required
-            />
-            <button className="btn btn-primary" type="submit" disabled={!messageText.trim() || submitting}>
-              {submitting ? 'Sending...' : 'Send'}
-            </button>
-          </form>
+                className="form-control chat-composer-input"
+                id="message"
+                name="message"
+                type="text"
+                placeholder="Write a message..."
+                value={messageText}
+                onChange={(event) => setMessageText(event.target.value)}
+                required
+              />
+              <button className="btn btn-primary chat-send-button" type="submit" disabled={!messageText.trim() || submitting}>
+                {submitting ? 'Sending...' : 'Send'}
+              </button>
+            </form>
+          </>
         ) : (
-          <p><Link to="/login">Sign in</Link> to send a message.</p>
+          <p className="chat-sign-in"><Link to="/login">Sign in</Link> to send a message.</p>
         )}
-      </section>
-
-      <section className="content-panel" aria-labelledby="profile-heading">
-        <h2 id="profile-heading">Chat profile</h2>
-        <p>Posting as: <strong id="chat-username">{currentUser ? currentUser.displayName : 'Guest Angler'}</strong></p>
-        <p>{currentUser ? 'Messages are shared with other signed-in members.' : 'Sign in to join the conversation.'}</p>
       </section>
     </main>
   );

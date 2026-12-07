@@ -135,3 +135,7 @@ For this deliverable I did the following. I checked the box `[x]` and added a de
 - [ ] **Data sent over WebSocket connection** - I did not complete this part of the deliverable.
 - [ ] **WebSocket data displayed** - I did not complete this part of the deliverable.
 - [ ] **Application is fully functional** - I did not complete this part of the deliverable.
+
+## Frontend testing
+
+Run `npm test` from this directory to execute the Playwright tests in Chromium. The tests cover protected routes, account creation and validation, chat messaging, and searching and adding fishing spots. API responses are mocked, so the frontend tests do not require the backend, a database, or external map services.
