@@ -33,6 +33,33 @@ function makeCollections() {
   };
 }
 
+async function createWebSocketTestServer(app, userCollection) {
+  const service = createHttpServer(app, userCollection);
+  await new Promise((resolve, reject) => {
+    service.httpServer.once('error', reject);
+    service.httpServer.listen(0, '127.0.0.1', resolve);
+  });
+
+  const { port } = service.httpServer.address();
+  return {
+    ...service,
+    url: `ws://127.0.0.1:${port}/ws`,
+  };
+}
+
+async function closeWebSocketTestServer(service, client) {
+  if (client?.readyState === WebSocket.OPEN) {
+    const closed = once(client, 'close');
+    client.close();
+    await closed;
+  } else if (client?.readyState === WebSocket.CLOSING) {
+    await once(client, 'close');
+  }
+
+  await new Promise((resolve) => service.webSocketServer.close(resolve));
+  await new Promise((resolve) => service.httpServer.close(resolve));
+}
+
 describe('backend API', () => {
   let collections;
   let app;
@@ -139,25 +166,51 @@ describe('backend API', () => {
     expect(response.body.msg).toBe('Unauthorized');
   });
 
-  test('accepts WebSocket connections on the service HTTP server', async () => {
-    const { httpServer, webSocketServer } = createHttpServer(app);
-    await new Promise((resolve, reject) => {
-      httpServer.once('error', reject);
-      httpServer.listen(0, '127.0.0.1', resolve);
+  test.each([
+    ['without an auth cookie', undefined],
+    ['with an invalid auth cookie', 'token=invalid-token'],
+  ])('rejects WebSocket connections %s', async (_description, cookie) => {
+    const service = await createWebSocketTestServer(app, collections.userCollection);
+    const client = new WebSocket(service.url, cookie ? { headers: { Cookie: cookie } } : {});
+    const responsePromise = new Promise((resolve, reject) => {
+      client.once('unexpected-response', (_request, response) => resolve(response));
+      client.once('error', reject);
     });
+    try {
+      const response = await responsePromise;
+      expect(response.statusCode).toBe(401);
+      if (cookie) {
+        expect(collections.userCollection.findOne).toHaveBeenCalledWith({ token: 'invalid-token' }, {});
+      } else {
+        expect(collections.userCollection.findOne).not.toHaveBeenCalled();
+      }
+    } finally {
+      await closeWebSocketTestServer(service, client);
+    }
+  });
 
-    const address = httpServer.address();
-    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+  test('accepts a WebSocket connection with a valid auth cookie', async () => {
+    collections.userCollection.findOne.mockImplementation(async ({ token }) => (
+      token === authenticatedUser.token ? authenticatedUser : null
+    ));
+    const service = await createWebSocketTestServer(app, collections.userCollection);
+    const client = new WebSocket(service.url, {
+      headers: { Cookie: 'token=valid-token' },
+    });
+    const connectionPromise = new Promise((resolve) => {
+      service.webSocketServer.once('connection', (webSocket) => resolve(webSocket.authUser));
+    });
 
     try {
       await once(client, 'open');
-      expect(webSocketServer.clients.size).toBe(1);
+      await expect(connectionPromise).resolves.toEqual({
+        email: authenticatedUser.email,
+        username: authenticatedUser.username,
+        displayName: authenticatedUser.displayName,
+      });
+      expect(collections.userCollection.findOne).toHaveBeenCalledWith({ token: 'valid-token' }, {});
     } finally {
-      const clientClosed = once(client, 'close');
-      client.close();
-      await clientClosed;
-      await new Promise((resolve) => webSocketServer.close(resolve));
-      await new Promise((resolve) => httpServer.close(resolve));
+      await closeWebSocketTestServer(service, client);
     }
   });
 

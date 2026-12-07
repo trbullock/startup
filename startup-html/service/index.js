@@ -1,4 +1,5 @@
 const http = require('node:http');
+const { parse: parseCookie } = require('cookie');
 const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const express = require('express');
@@ -247,11 +248,45 @@ function createApp({ userCollection, popularSpotsCollection, chatMessagesCollect
   return app;
 }
 
-function createHttpServer(app) {
+function createHttpServer(app, userCollection) {
   const httpServer = http.createServer(app);
-  const webSocketServer = new WebSocketServer({ server: httpServer });
+  const webSocketServer = new WebSocketServer({ noServer: true });
+
+  httpServer.on('upgrade', async (request, socket, head) => {
+    const requestPath = new URL(request.url || '/', 'http://localhost').pathname;
+    if (requestPath !== '/ws') {
+      rejectWebSocketUpgrade(socket, 404);
+      return;
+    }
+
+    try {
+      const token = parseCookie(request.headers.cookie || '')[authCookieName];
+      const user = await findUser(userCollection, 'token', token);
+      if (!user) {
+        rejectWebSocketUpgrade(socket, 401);
+        return;
+      }
+
+      webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
+        webSocket.authUser = publicUser(user);
+        webSocketServer.emit('connection', webSocket, request);
+      });
+    } catch (error) {
+      console.error('Unable to authenticate WebSocket connection:', error);
+      rejectWebSocketUpgrade(socket, 500);
+    }
+  });
 
   return { httpServer, webSocketServer };
+}
+
+function rejectWebSocketUpgrade(socket, statusCode) {
+  if (socket.destroyed) return;
+
+  const statusText = http.STATUS_CODES[statusCode] || 'Internal Server Error';
+  socket.end(
+    `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+  );
 }
 
 async function createUser(userCollection, email, password, username, displayName) {
@@ -301,7 +336,7 @@ async function startServer() {
     chatMessagesCollection: database.chatMessagesCollection,
   });
 
-  const { httpServer } = createHttpServer(app);
+  const { httpServer } = createHttpServer(app, database.userCollection);
   return httpServer.listen(port, () => {
     console.log(`Listening on port ${port}`);
   });
