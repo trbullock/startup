@@ -1,7 +1,9 @@
+const http = require('node:http');
 const cookieParser = require('cookie-parser');
 const bcrypt = require('bcryptjs');
 const express = require('express');
 const uuid = require('uuid');
+const { WebSocketServer } = require('ws');
 
 const authCookieName = 'token';
 const userIdentityCollation = { locale: 'en', strength: 2 };
@@ -245,6 +247,13 @@ function createApp({ userCollection, popularSpotsCollection, chatMessagesCollect
   return app;
 }
 
+function createHttpServer(app) {
+  const httpServer = http.createServer(app);
+  const webSocketServer = new WebSocketServer({ server: httpServer });
+
+  return { httpServer, webSocketServer };
+}
+
 async function createUser(userCollection, email, password, username, displayName) {
   const passwordHash = await bcrypt.hash(password, 10);
 
@@ -292,7 +301,8 @@ async function startServer() {
     chatMessagesCollection: database.chatMessagesCollection,
   });
 
-  return app.listen(port, () => {
+  const { httpServer } = createHttpServer(app);
+  return httpServer.listen(port, () => {
     console.log(`Listening on port ${port}`);
   });
 }
@@ -305,4 +315,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { createApp, startServer };
+module.exports = { createApp, createHttpServer, startServer };

@@ -1,8 +1,10 @@
 const bcrypt = require('bcryptjs');
+const { once } = require('node:events');
 const request = require('supertest');
+const { WebSocket } = require('ws');
 jest.mock('uuid', () => ({ v4: () => 'test-uuid' }));
 
-const { createApp } = require('./index');
+const { createApp, createHttpServer } = require('./index');
 
 const authenticatedUser = {
   _id: 'user-1',
@@ -135,6 +137,28 @@ describe('backend API', () => {
 
     expect(response.status).toBe(401);
     expect(response.body.msg).toBe('Unauthorized');
+  });
+
+  test('accepts WebSocket connections on the service HTTP server', async () => {
+    const { httpServer, webSocketServer } = createHttpServer(app);
+    await new Promise((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(0, '127.0.0.1', resolve);
+    });
+
+    const address = httpServer.address();
+    const client = new WebSocket(`ws://127.0.0.1:${address.port}`);
+
+    try {
+      await once(client, 'open');
+      expect(webSocketServer.clients.size).toBe(1);
+    } finally {
+      const clientClosed = once(client, 'close');
+      client.close();
+      await clientClosed;
+      await new Promise((resolve) => webSocketServer.close(resolve));
+      await new Promise((resolve) => httpServer.close(resolve));
+    }
   });
 
   test('creates a fishing spot for the authenticated user', async () => {
